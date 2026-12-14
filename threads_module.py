@@ -96,7 +96,8 @@ class ThreadsModule:
     async def status(self) -> dict:
         result = {'account': 'astro_orbi', 'profile': 'https://www.threads.com/@astro_orbi',
                   'publishing_enabled': self.publishing, 'worker_last_ok': self.worker_last_ok,
-                  'worker_error': self.worker_error, 'connected': False}
+                  'worker_error': self.worker_error, 'connected': False,
+                  'own_first_reply_supported': True}
         result['growth_policy'] = self.growth.policy()
         if not self.seed_token:
             return {**result, 'next_step': 'Добавить THREADS_ACCESS_TOKEN в Render Environment.'}
@@ -116,7 +117,7 @@ class ThreadsModule:
 
     async def save_draft(self, text: str, publish_at: str, draft_id: str = '',
                          expected_revision: str = '', *, post_id: str = '',
-                         reply_to_id: str = '') -> dict:
+                         reply_to_id: str = '', first_reply_text: str | None = None) -> dict:
         text = text_value(text)
         schedule, ts = schedule_value(publish_at)
         if bool(post_id) != bool(reply_to_id):
@@ -136,6 +137,13 @@ class ThreadsModule:
             if reply_to_id:
                 api, _ = await self.verified_access()
                 draft['reply_target'] = await api.reply_target(post_id, reply_to_id)
+        if first_reply_text is not None:
+            if draft.get('reply_target'):
+                raise ValueError('Первый ответ можно добавить только к исходному посту.')
+            if first_reply_text.strip():
+                draft['first_reply_text'] = text_value(first_reply_text)
+            else:
+                draft.pop('first_reply_text', None)
         # Editing queued content always revokes approval and removes it from due.
         draft = {**draft, 'text': text, 'publish_at': schedule, 'publish_at_ts': ts,
                  'status': 'draft', 'approved_by': None, 'approved_at': None,
@@ -170,9 +178,7 @@ class ThreadsModule:
             draft = await self.store.get(draft_id)
             if draft['status'] == 'publishing':
                 with suppress(RevisionConflict):
-                    await self.store.put({**draft, 'status': 'needs_review',
-                        'error': 'Процесс прервался. Проверьте профиль перед новой отправкой.'},
-                        draft['revision'])
+                    await self.mark_publication_for_review(draft, interrupted=True)
         if not self.publishing:
             return
         due = await self.store.due(now)
@@ -216,14 +222,36 @@ class ThreadsModule:
                                                          target['id'] if target is not None else None)
                     draft = await self.store.put({**draft, 'container_id': container_id}, draft['revision'])
                     post_id = await api.publish(container_id, auth['user_id'])
-                    await self.store.put({**draft, 'status': 'published', 'post_id': post_id,
-                                         'published_at': time.time()}, draft['revision'])
+                    if draft.get('first_reply_text'):
+                        # Record the public parent ID before attempting any reply.
+                        draft = {**draft, 'post_id': post_id, 'published_at': time.time(),
+                                 'first_reply_status': 'publishing'}
+                        draft = await self.store.put(draft, draft['revision'])
+                        reply_container_id = await api.create_text(
+                            draft['first_reply_text'], auth['user_id'], post_id)
+                        draft = await self.store.put({**draft,
+                            'first_reply_container_id': reply_container_id}, draft['revision'])
+                        reply_id = await api.publish(reply_container_id, auth['user_id'])
+                        await self.store.put({**draft, 'status': 'published',
+                            'first_reply_status': 'published', 'first_reply_id': reply_id},
+                            draft['revision'])
+                    else:
+                        await self.store.put({**draft, 'status': 'published', 'post_id': post_id,
+                                             'published_at': time.time()}, draft['revision'])
             except Exception:
                 # Do not retry writes: a lost response may already mean a public post.
                 with suppress(Exception):
-                    await self.store.put({**draft, 'status': 'needs_review',
-                        'error': 'Результат не подтверждён. Проверьте профиль; автоповтора нет.'},
-                        draft['revision'])
+                    await self.mark_publication_for_review(draft)
+
+    async def mark_publication_for_review(self, draft: dict, *, interrupted: bool = False):
+        error = ('Процесс прервался. Проверьте профиль перед новой отправкой.' if interrupted
+                 else 'Результат не подтверждён. Проверьте профиль; автоповтора нет.')
+        needs_review = {**draft, 'status': 'needs_review', 'error': error}
+        if draft.get('post_id') and draft.get('first_reply_text'):
+            needs_review.update(first_reply_status='needs_review', error=(
+                'Исходный пост опубликован. Первый ответ не подтверждён. '
+                'Проверьте ветку; автоповтора нет.'))
+        await self.store.put(needs_review, draft['revision'])
 
     async def worker(self):
         if self.seed_token:
@@ -238,15 +266,18 @@ class ThreadsModule:
                 detail = str(exc) if isinstance(exc, ThreadsError) else type(exc).__name__
                 log.warning('Astro Orbi: startup read check failed: %s', detail)
         while True:
+            stage = 'publication_queue'
             try:
                 await self.run_due()
                 if self.seed_token:
+                    stage = 'token_refresh'
                     await self.refresh_access()
                 self.worker_last_ok = datetime.now(timezone.utc).isoformat()
                 self.worker_error = None
-            except Exception:
-                self.worker_error = 'Проверьте доступ Threads и постоянное хранилище.'
-                log.warning('Astro Orbi worker temporarily unavailable; inspect threads_status.')
+            except Exception as exc:
+                # Only expose a fixed stage and exception class, never request details.
+                self.worker_error = f'{stage}: {type(exc).__name__}'
+                log.warning('Astro Orbi worker failed at %s (%s).', stage, type(exc).__name__)
             await asyncio.sleep(60)
 
     @asynccontextmanager
@@ -326,16 +357,20 @@ def register_threads(mcp, module: ThreadsModule, authorize, login: str):
     @mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False})
     async def threads_save_draft(text: str, publish_at: str, draft_id: str = '',
                                  expected_revision: str = '', post_id: str = '',
-                                 reply_to_id: str = '') -> dict:
+                                 reply_to_id: str = '', first_reply_text: str | None = None) -> dict:
         """Сохранить текстовый черновик без публикации. ISO-время обязательно с часовым поясом.
 
         Изменение существующего текста или времени отменяет прежнее согласование.
         Для нового ответа укажите post_id своей публикации и reply_to_id комментария.
         При редактировании адресат сохраняется, эти два поля опустите.
+        Для нового исходного поста можно сохранить first_reply_text вместе с постом.
+        Этот текст публикуется отдельным ответом сразу после получения ID поста.
+        При редактировании пропустите first_reply_text, чтобы сохранить его, или передайте пустую строку, чтобы убрать.
         """
         authorize()
         return await module.save_draft(text, publish_at, draft_id, expected_revision,
-                                       post_id=post_id, reply_to_id=reply_to_id)
+                                       post_id=post_id, reply_to_id=reply_to_id,
+                                       first_reply_text=first_reply_text)
 
     @mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True})
     async def threads_approve_draft(draft_id: str, expected_revision: str) -> dict:
