@@ -66,6 +66,8 @@ async def auto(module, text, when):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reply_uncertain', [False, True])
 async def test_autonomous_post_and_first_reply(module, monkeypatch, reply_uncertain):
+    reply_attempts = []
+
     class PostAndReplyAPI(API):
         async def create_text(self, text, user_id, reply_to_id=None):
             self.calls.append(('create', text, reply_to_id))
@@ -75,9 +77,18 @@ async def test_autonomous_post_and_first_reply(module, monkeypatch, reply_uncert
             self.calls.append(('publish', container_id))
             if container_id == '5678':
                 return '9012'
-            if reply_uncertain:
+            reply_attempts.append(container_id)
+            if reply_uncertain and len(reply_attempts) == 1:
                 raise ThreadsError('timeout')
             return '9013'
+
+        async def container_status(self, container_id):
+            self.calls.append(('status', container_id))
+            return 'FINISHED'
+
+        async def replies(self, post_id, after=''):
+            assert post_id == '9012'
+            return {'data': [], 'after': None}
 
     module.api_factory = PostAndReplyAPI
     monkeypatch.setenv('THREADS_EXTERNAL_REPLIES_ENABLED', 'false')
@@ -100,8 +111,17 @@ async def test_autonomous_post_and_first_reply(module, monkeypatch, reply_uncert
     assert result.get('first_reply_id') == (None if reply_uncertain else '9013')
     assert PostAndReplyAPI.calls == [
         ('create', edited['text'], None), ('publish', '5678'),
-        ('create', reply, '9012'), ('publish', '5679'),
+        ('create', reply, '9012'), ('status', '5679'), ('publish', '5679'),
     ]
+    if reply_uncertain:
+        recovered = await module.recover_first_reply(edited['id'], result['revision'])
+        assert recovered['status'] == recovered['first_reply_status'] == 'published'
+        assert recovered['post_id'] == '9012' and recovered['first_reply_id'] == '9013'
+        assert PostAndReplyAPI.calls[-2:] == [('status', '5679'), ('publish', '5679')]
+        assert PostAndReplyAPI.calls.count(('publish', '5678')) == 1
+        assert PostAndReplyAPI.calls.count(('create', reply, '9012')) == 1
+        with pytest.raises(ValueError):
+            await module.recover_first_reply(edited['id'], recovered['revision'])
 
 
 @pytest.mark.asyncio

@@ -126,6 +126,13 @@ class ThreadsAPI:
                                     creation_id=media_id(container_id))
         return media_id(str(result.get('id', '')))
 
+    async def container_status(self, container_id: str) -> str:
+        result = await self.request('GET', media_id(container_id), fields='status')
+        status = result.get('status')
+        if status not in ('IN_PROGRESS', 'FINISHED', 'PUBLISHED', 'ERROR', 'EXPIRED'):
+            raise ThreadsError('Threads вернул неизвестный статус контейнера.')
+        return status
+
     async def refresh(self) -> dict:
         result = await self.request('GET', 'refresh_access_token', grant_type='th_refresh_token')
         if not isinstance(result.get('access_token'), str) or not result['access_token']:

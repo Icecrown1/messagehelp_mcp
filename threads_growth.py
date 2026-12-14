@@ -209,11 +209,16 @@ def register_growth(mcp, module, authorize, login):
         return await growth.save_external_reply(post_id, text, publish_at)
 
     @mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True})
-    async def threads_queue_autonomous(draft_id: str, expected_revision: str) -> dict:
+    async def threads_queue_autonomous(draft_id: str, expected_revision: str,
+                                       recover_first_reply: bool = False) -> dict:
         """ПУБЛИЧНАЯ отложенная публикация по постоянному разрешению владельца от 07.11.2026.
         Прочитайте brief и preview. Отдельное согласование текста не требуется в рамках policy.
         До 6 дополнительных постов (всего до 12) или 5 чужих ответов за день UTC+5.
         Чужие ответы требуют отдельного включённого флага и ранее найденного исходного поста.
+        recover_first_reply проверяет ветку и восстанавливает только готовый контейнер
+        первого ответа. Исходный пост на этом этапе уже опубликован.
         """
         authorize()
+        if recover_first_reply:
+            return await module.recover_first_reply(draft_id, expected_revision)
         return await growth.queue(draft_id, expected_revision, login)

@@ -12,9 +12,9 @@ from uuid import uuid4
 
 from redis.asyncio import Redis
 
-from threads_client import ThreadsAPI, ThreadsError
+from threads_client import ThreadsAPI, ThreadsError, media_id
 from threads_store import RevisionConflict, ThreadsStore
-from threads_growth import PolicyBlocked, PublicationDeferred, ThreadsGrowth, register_growth
+from threads_growth import TZ, PolicyBlocked, PublicationDeferred, ThreadsGrowth, register_growth
 from threads_rebind import verify_history
 
 log = logging.getLogger(__name__)
@@ -231,6 +231,7 @@ class ThreadsModule:
                             draft['first_reply_text'], auth['user_id'], post_id)
                         draft = await self.store.put({**draft,
                             'first_reply_container_id': reply_container_id}, draft['revision'])
+                        await self.wait_for_first_reply(api, reply_container_id)
                         reply_id = await api.publish(reply_container_id, auth['user_id'])
                         await self.store.put({**draft, 'status': 'published',
                             'first_reply_status': 'published', 'first_reply_id': reply_id},
@@ -252,6 +253,58 @@ class ThreadsModule:
                 'Исходный пост опубликован. Первый ответ не подтверждён. '
                 'Проверьте ветку; автоповтора нет.'))
         await self.store.put(needs_review, draft['revision'])
+
+    async def wait_for_first_reply(self, api, container_id: str):
+        for attempt in range(6):
+            status = await api.container_status(container_id)
+            if status == 'FINISHED':
+                return
+            if status != 'IN_PROGRESS':
+                raise ThreadsError(f'Контейнер первого ответа: {status}.')
+            if attempt < 5:
+                await asyncio.sleep(4)
+        raise ThreadsError('Контейнер первого ответа ещё обрабатывается.')
+
+    async def recover_first_reply(self, draft_id: str, revision: str) -> dict:
+        if not self.publishing or not self.growth.policy()['autonomy_enabled']:
+            raise PermissionError('Автономные публикации выключены.')
+        if not 9 <= datetime.fromtimestamp(time.time(), TZ).hour < 22:
+            raise PermissionError('Публикации разрешены с 09:00 до 22:00 UTC+5.')
+        draft = await self.get_draft(draft_id)
+        if draft['revision'] != revision:
+            raise RevisionConflict('Черновик изменился; заново прочитайте preview.')
+        if (draft.get('first_reply_status') != 'needs_review' or not draft.get('autonomous')
+                or not draft.get('post_id') or not draft.get('first_reply_container_id')):
+            raise ValueError('Нет сохранённого контейнера первого ответа для проверки.')
+        api, auth = await self.verified_access()
+        if draft['user_id'] != auth['user_id']:
+            raise ThreadsError('Аккаунт отличается от согласованного.')
+        after = ''
+        seen = set()
+        while True:
+            page = await api.replies(draft['post_id'], after)
+            for reply in page['data']:
+                if (str(reply.get('username', '')).casefold() == 'astro_orbi'
+                        and reply.get('text') == draft['first_reply_text']):
+                    return await self.store.put({**draft, 'status': 'published', 'error': None,
+                        'first_reply_status': 'published',
+                        'first_reply_id': media_id(str(reply['id']))}, revision)
+            after = page['after']
+            if not after:
+                break
+            if after in seen:
+                raise ThreadsError('Не удалось проверить все ответы в ветке.')
+            seen.add(after)
+        if draft.get('first_reply_recovery_attempted'):
+            raise ValueError('Повторная публикация ответа уже проверялась.')
+        container_id = draft['first_reply_container_id']
+        state = await api.container_status(container_id)
+        if state != 'FINISHED':
+            raise ThreadsError(f'Контейнер первого ответа: {state}. Публикация не запущена.')
+        draft = await self.store.put({**draft, 'first_reply_recovery_attempted': True}, revision)
+        reply_id = await api.publish(container_id, auth['user_id'])
+        return await self.store.put({**draft, 'status': 'published', 'error': None,
+            'first_reply_status': 'published', 'first_reply_id': reply_id}, draft['revision'])
 
     async def worker(self):
         if self.seed_token:
