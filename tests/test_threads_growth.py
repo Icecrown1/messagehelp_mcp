@@ -7,7 +7,7 @@ import fakeredis.aioredis
 import httpx
 import pytest
 
-from threads_client import ThreadsAPI
+from threads_client import ThreadsAPI, ThreadsError
 from threads_growth import PolicyBlocked, TZ
 from threads_module import ThreadsModule
 from threads_store import RevisionConflict, ThreadsStore
@@ -61,6 +61,47 @@ def at(hour, minute=0, day=8):
 async def auto(module, text, when):
     d = await module.save_draft(text, when)
     return await module.growth.queue(d['id'], d['revision'], 'icecrown1')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reply_uncertain', [False, True])
+async def test_autonomous_post_and_first_reply(module, monkeypatch, reply_uncertain):
+    class PostAndReplyAPI(API):
+        async def create_text(self, text, user_id, reply_to_id=None):
+            self.calls.append(('create', text, reply_to_id))
+            return '5679' if reply_to_id else '5678'
+
+        async def publish(self, container_id, user_id):
+            self.calls.append(('publish', container_id))
+            if container_id == '5678':
+                return '9012'
+            if reply_uncertain:
+                raise ThreadsError('timeout')
+            return '9013'
+
+    module.api_factory = PostAndReplyAPI
+    monkeypatch.setenv('THREADS_EXTERNAL_REPLIES_ENABLED', 'false')
+    reply = 'Открой AstroOrbi в Telegram. https://t.me/AstroOrbI_Bot'
+    draft = await module.save_draft('Исходный пост', at(10), first_reply_text=reply)
+    edited = await module.save_draft('Новый текст поста', at(10), draft['id'], draft['revision'])
+    assert edited['first_reply_text'] == reply
+    with pytest.raises(RevisionConflict):
+        await module.growth.queue(draft['id'], draft['revision'], 'icecrown1')
+    await module.growth.queue(edited['id'], edited['revision'], 'icecrown1')
+
+    monkeypatch.setattr(time, 'time', lambda: edited['publish_at_ts'] + 2)
+    await module.run_due()
+    await module.run_due()
+
+    result = await module.get_draft(edited['id'])
+    assert result['post_id'] == '9012'
+    expected_status = 'needs_review' if reply_uncertain else 'published'
+    assert result['status'] == result['first_reply_status'] == expected_status
+    assert result.get('first_reply_id') == (None if reply_uncertain else '9013')
+    assert PostAndReplyAPI.calls == [
+        ('create', edited['text'], None), ('publish', '5678'),
+        ('create', reply, '9012'), ('publish', '5679'),
+    ]
 
 
 @pytest.mark.asyncio
