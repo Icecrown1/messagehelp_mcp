@@ -34,6 +34,9 @@ class FakeAPI:
             raise ThreadsError('timeout')
         return '9012'
 
+    async def container_status(self, container_id):
+        return 'FINISHED'
+
     async def refresh(self):
         self.calls.append(('refresh',))
         return {'access_token': 'rotated-secret-test-only', 'expires_in': 5184000}
@@ -345,3 +348,4 @@ async def test_enabled_module_lifespan_keeps_health_and_auth(server_env, monkeyp
                                     base_url='https://test.example') as client:
             assert (await client.get('/health')).status_code == 200
             assert (await client.post('/mcp', json={'method': 'tools/list'})).status_code == 401
+

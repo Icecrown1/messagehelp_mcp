@@ -43,6 +43,9 @@ class API:
         self.calls.append(('publish',))
         return '9012'
 
+    async def container_status(self, container_id):
+        return 'FINISHED'
+
 
 @pytest.fixture
 def module(monkeypatch):
@@ -110,7 +113,7 @@ async def test_autonomous_post_and_first_reply(module, monkeypatch, reply_uncert
     assert result['status'] == result['first_reply_status'] == expected_status
     assert result.get('first_reply_id') == (None if reply_uncertain else '9013')
     assert PostAndReplyAPI.calls == [
-        ('create', edited['text'], None), ('publish', '5678'),
+        ('create', edited['text'], None), ('status', '5678'), ('publish', '5678'),
         ('create', reply, '9012'), ('status', '5679'), ('publish', '5679'),
     ]
     if reply_uncertain:
@@ -280,3 +283,4 @@ async def test_worker_waits_for_actual_gap_without_cancelling_or_duplicate(modul
     assert (await module.get_draft(second['id']))['status'] == 'published'
     await module.run_due()
     assert len(API.calls) == 4
+
