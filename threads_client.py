@@ -1,7 +1,23 @@
 """Small, account-bound Threads client. No generic URL or credential tool."""
 import re
+import logging
 
 import httpx
+
+
+class _RefreshRequestLogFilter(logging.Filter):
+    def filter(self, record):
+        # Meta requires this credential as a query parameter. HTTPX logs URLs at
+        # INFO level, so replace the entire refresh log before any handler sees it.
+        message = record.getMessage()
+        if any(host + '/refresh_access_token' in message for host in
+               ('graph.threads.com', 'graph.threads.net')):
+            record.msg = 'Threads refresh request (credential URL withheld).'
+            record.args = ()
+        return True
+
+
+logging.getLogger('httpx').addFilter(_RefreshRequestLogFilter())
 
 
 class ThreadsError(RuntimeError):
@@ -42,7 +58,7 @@ class ThreadsAPI:
         try:
             async with httpx.AsyncClient(
                 # Token management is a root endpoint, outside API v1.0.
-                base_url=('https://graph.threads.net/' if path == 'refresh_access_token'
+                base_url=('https://graph.threads.com/' if path == 'refresh_access_token'
                           else 'https://graph.threads.net/v1.0/'), timeout=20,
                 follow_redirects=False, transport=self.transport,
                 headers={'Authorization': f'Bearer {self.token}'},
@@ -153,7 +169,8 @@ class ThreadsAPI:
         return status
 
     async def refresh(self) -> dict:
-        result = await self.request('GET', 'refresh_access_token', grant_type='th_refresh_token')
+        result = await self.request('GET', 'refresh_access_token',
+                                    grant_type='th_refresh_token', access_token=self.token)
         if not isinstance(result.get('access_token'), str) or not result['access_token']:
             raise ThreadsError('Не удалось обновить доступ Threads.')
         expires = result.get('expires_in')
