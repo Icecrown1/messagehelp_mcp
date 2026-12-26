@@ -1,5 +1,6 @@
 import asyncio
 import time
+import logging
 
 import httpx
 import pytest
@@ -9,19 +10,22 @@ from test_threads import FakeAPI, queue, queued
 
 
 @pytest.mark.asyncio
-async def test_refresh_uses_root_endpoint_and_keeps_secret_out_of_url():
+async def test_refresh_uses_documented_parameters_and_redacts_http_logs(caplog):
+    caplog.set_level(logging.INFO, logger='httpx')
     paths = []
 
     def handler(request):
         paths.append(request.url.path)
-        assert request.url.host == 'graph.threads.net'
         assert request.headers['Authorization'] == 'Bearer test-secret-only'
-        assert 'test-secret-only' not in str(request.url)
         if request.url.path == '/refresh_access_token':
+            assert request.url.host == 'graph.threads.com'
             assert request.url.params['grant_type'] == 'th_refresh_token'
+            assert request.url.params['access_token'] == 'test-secret-only'
             return httpx.Response(200, json={'access_token': 'rotated-test-only',
                                            'expires_in': 5184000})
         if request.url.path == '/v1.0/me':
+            assert request.url.host == 'graph.threads.net'
+            assert 'test-secret-only' not in str(request.url)
             return httpx.Response(200, json={'id': '1234', 'username': 'astro_orbi'})
         return httpx.Response(404, json={'error': {'code': 100}})
 
@@ -29,6 +33,9 @@ async def test_refresh_uses_root_endpoint_and_keeps_secret_out_of_url():
     assert (await api.refresh())['expires_in'] == 5184000
     await api.identity()
     assert paths == ['/refresh_access_token', '/v1.0/me']
+    assert 'test-secret-only' not in caplog.text
+    assert 'rotated-test-only' not in caplog.text
+    assert 'credential URL withheld' in caplog.text
 
 
 @pytest.mark.asyncio

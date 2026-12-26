@@ -47,3 +47,30 @@ async def test_every_container_is_inspected_without_writes_or_secret_output():
     assert not result[1]['profile_matches']
     assert 'private' not in repr(result)
     assert rows == original
+
+
+@pytest.mark.asyncio
+async def test_startup_audit_reads_existing_auth_and_exposes_only_safe_results(monkeypatch):
+    import threads_diagnostics
+    from threads_module import ThreadsModule
+
+    calls = []
+
+    class Store:
+        async def get(self, record_id):
+            calls.append(('get', record_id))
+            return {'token': 'synthetic-private-token', 'user_id': '1234'}
+
+    async def inspect(store, api, user_id, start, end):
+        assert api == 'synthetic-private-token' and user_id == '1234'
+        assert end - start == 7 * 86400
+        calls.append(('inspect',))
+        return [{'id': 'synthetic-id', 'container_status': 'EXPIRED'}]
+
+    monkeypatch.setattr(threads_diagnostics, 'inspect_attempts', inspect)
+    module = ThreadsModule(Store(), 'unused-seed', True, api_factory=lambda token: token)
+    await module.inspect_recent_attempts()
+    assert module.recovery_inspection['status'] == 'complete'
+    assert module.recovery_inspection['attempts'][0]['container_status'] == 'EXPIRED'
+    assert 'synthetic-private-token' not in repr(module.recovery_inspection)
+    assert calls == [('get', 'auth'), ('inspect',)]

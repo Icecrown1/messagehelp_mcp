@@ -6,7 +6,7 @@ import os
 import re
 import time
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -52,6 +52,7 @@ class ThreadsModule:
         self.worker_last_ok = None
         self.worker_error = None
         self.worker_diagnostic = None
+        self.recovery_inspection = None
         self.growth = ThreadsGrowth(self)
 
     async def access(self) -> tuple[ThreadsAPI, dict]:
@@ -101,6 +102,7 @@ class ThreadsModule:
                   'own_first_reply_supported': True}
         result['growth_policy'] = self.growth.policy()
         result['worker_diagnostic'] = self.worker_diagnostic
+        result['recovery_inspection'] = self.recovery_inspection
         if not self.seed_token:
             return {**result, 'next_step': 'Добавить THREADS_ACCESS_TOKEN в Render Environment.'}
         api, auth = await self.verified_access()
@@ -350,15 +352,37 @@ class ThreadsModule:
                 log.warning('Astro Orbi worker failed: %s', self.worker_diagnostic)
             await asyncio.sleep(60)
 
+    async def inspect_recent_attempts(self):
+        """One read-only audit per start, independent of the publishing worker."""
+        from threads_diagnostics import inspect_attempts
+        end = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=7)
+        self.recovery_inspection = {'start': start.isoformat(), 'end': end.isoformat(),
+                                    'status': 'running'}
+        try:
+            async with asyncio.timeout(90):
+                # Read only the existing auth. Never seed, refresh or rebind here.
+                auth = await self.store.get('auth')
+                results = await inspect_attempts(self.store, self.api_factory(auth['token']),
+                    auth['user_id'], start.timestamp(), end.timestamp())
+                self.recovery_inspection.update(status='complete', attempts=results,
+                    inspected_at=datetime.now(timezone.utc).isoformat())
+        except Exception as exc:
+            self.recovery_inspection.update(status='failed', error=safe_diagnostic(exc))
+
     @asynccontextmanager
     async def lifespan(self, server):
         task = asyncio.create_task(self.worker())
+        inspection = asyncio.create_task(self.inspect_recent_attempts())
         try:
             yield {}
         finally:
             task.cancel()
+            inspection.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+            with suppress(asyncio.CancelledError):
+                await inspection
             await self.store.redis.aclose()
 
 
