@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from redis.asyncio import Redis
 
-from threads_client import ThreadsAPI, ThreadsError, media_id
+from threads_client import ThreadsAPI, ThreadsError, media_id, safe_diagnostic
 from threads_store import RevisionConflict, ThreadsStore
 from threads_growth import TZ, PolicyBlocked, PublicationDeferred, ThreadsGrowth, register_growth
 from threads_rebind import verify_history
@@ -51,6 +51,7 @@ class ThreadsModule:
         self.rebind_from_user_id = rebind_from_user_id
         self.worker_last_ok = None
         self.worker_error = None
+        self.worker_diagnostic = None
         self.growth = ThreadsGrowth(self)
 
     async def access(self) -> tuple[ThreadsAPI, dict]:
@@ -99,6 +100,7 @@ class ThreadsModule:
                   'worker_error': self.worker_error, 'connected': False,
                   'own_first_reply_supported': True}
         result['growth_policy'] = self.growth.policy()
+        result['worker_diagnostic'] = self.worker_diagnostic
         if not self.seed_token:
             return {**result, 'next_step': 'Добавить THREADS_ACCESS_TOKEN в Render Environment.'}
         api, auth = await self.verified_access()
@@ -209,6 +211,7 @@ class ThreadsModule:
                 with suppress(RevisionConflict):
                     await self.store.put({**draft, 'status': 'cancelled', 'error': str(exc)}, draft['revision'])
                 continue
+            stage = 'verify_account'
             try:
                 # Bound the attempt below the abandoned threshold even on a slow API.
                 async with asyncio.timeout(120):
@@ -218,20 +221,27 @@ class ThreadsModule:
                     target = draft.get('reply_target')
                     if draft.get('external_reply'):
                         await self.growth.verify_target(api, target)
+                    stage = 'create_container'
                     container_id = await api.create_text(draft['text'], auth['user_id'],
                                                          target['id'] if target is not None else None)
                     draft = await self.store.put({**draft, 'container_id': container_id}, draft['revision'])
+                    stage = 'wait_container'
+                    await self.wait_for_container(api, container_id)
+                    stage = 'publish_container'
                     post_id = await api.publish(container_id, auth['user_id'])
                     if draft.get('first_reply_text'):
                         # Record the public parent ID before attempting any reply.
                         draft = {**draft, 'post_id': post_id, 'published_at': time.time(),
                                  'first_reply_status': 'publishing'}
                         draft = await self.store.put(draft, draft['revision'])
+                        stage = 'create_first_reply'
                         reply_container_id = await api.create_text(
                             draft['first_reply_text'], auth['user_id'], post_id)
                         draft = await self.store.put({**draft,
                             'first_reply_container_id': reply_container_id}, draft['revision'])
+                        stage = 'wait_first_reply'
                         await self.wait_for_first_reply(api, reply_container_id)
+                        stage = 'publish_first_reply'
                         reply_id = await api.publish(reply_container_id, auth['user_id'])
                         await self.store.put({**draft, 'status': 'published',
                             'first_reply_status': 'published', 'first_reply_id': reply_id},
@@ -239,10 +249,12 @@ class ThreadsModule:
                     else:
                         await self.store.put({**draft, 'status': 'published', 'post_id': post_id,
                                              'published_at': time.time()}, draft['revision'])
-            except Exception:
+            except Exception as exc:
                 # Do not retry writes: a lost response may already mean a public post.
+                diagnostic = {'stage': stage, **safe_diagnostic(exc)}
+                log.warning('Astro Orbi publication %s: %s', draft['id'], diagnostic)
                 with suppress(Exception):
-                    await self.mark_publication_for_review(draft)
+                    await self.mark_publication_for_review({**draft, 'failure_diagnostic': diagnostic})
 
     async def mark_publication_for_review(self, draft: dict, *, interrupted: bool = False):
         error = ('Процесс прервался. Проверьте профиль перед новой отправкой.' if interrupted
@@ -254,16 +266,19 @@ class ThreadsModule:
                 'Проверьте ветку; автоповтора нет.'))
         await self.store.put(needs_review, draft['revision'])
 
-    async def wait_for_first_reply(self, api, container_id: str):
-        for attempt in range(6):
+    async def wait_for_container(self, api, container_id: str):
+        for attempt in range(9):
             status = await api.container_status(container_id)
             if status == 'FINISHED':
                 return
             if status != 'IN_PROGRESS':
-                raise ThreadsError(f'Контейнер первого ответа: {status}.')
-            if attempt < 5:
+                raise ThreadsError(f'Контейнер публикации: {status}.')
+            if attempt < 8:
                 await asyncio.sleep(4)
-        raise ThreadsError('Контейнер первого ответа ещё обрабатывается.')
+        raise ThreadsError('Контейнер ещё обрабатывается.')
+
+    async def wait_for_first_reply(self, api, container_id: str):
+        await self.wait_for_container(api, container_id)
 
     async def recover_first_reply(self, draft_id: str, revision: str) -> dict:
         if not self.publishing or not self.growth.policy()['autonomy_enabled']:
@@ -327,10 +342,12 @@ class ThreadsModule:
                     await self.refresh_access()
                 self.worker_last_ok = datetime.now(timezone.utc).isoformat()
                 self.worker_error = None
+                self.worker_diagnostic = None
             except Exception as exc:
                 # Only expose a fixed stage and exception class, never request details.
                 self.worker_error = f'{stage}: {type(exc).__name__}'
-                log.warning('Astro Orbi worker failed at %s (%s).', stage, type(exc).__name__)
+                self.worker_diagnostic = {'stage': stage, **safe_diagnostic(exc)}
+                log.warning('Astro Orbi worker failed: %s', self.worker_diagnostic)
             await asyncio.sleep(60)
 
     @asynccontextmanager
@@ -440,3 +457,4 @@ def register_threads(mcp, module: ThreadsModule, authorize, login: str):
         """Убрать из очереди до начала публикации. Опубликованные посты не удаляет."""
         authorize()
         return await module.cancel(draft_id, expected_revision)
+

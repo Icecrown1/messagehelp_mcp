@@ -5,7 +5,18 @@ import httpx
 
 
 class ThreadsError(RuntimeError):
-    pass
+    def __init__(self, message, *, http_status=None, code=None, subcode=None):
+        super().__init__(message)
+        # Only bounded numeric diagnostics can leave this client.
+        self.details = {key: value for key, value in {
+            'http_status': http_status, 'code': code, 'subcode': subcode,
+        }.items() if type(value) is int and 0 <= value <= 2**31 - 1}
+
+
+def safe_diagnostic(exc):
+    if isinstance(exc, ThreadsError):
+        return {'kind': 'threads_api', **exc.details}
+    return {'kind': 'timeout' if isinstance(exc, TimeoutError) else 'internal'}
 
 
 def media_id(value: str) -> str:
@@ -30,18 +41,26 @@ class ThreadsAPI:
     async def request(self, method: str, path: str, **values) -> dict:
         try:
             async with httpx.AsyncClient(
-                base_url='https://graph.threads.net/v1.0/', timeout=20,
+                # Token management is a root endpoint, outside API v1.0.
+                base_url=('https://graph.threads.net/' if path == 'refresh_access_token'
+                          else 'https://graph.threads.net/v1.0/'), timeout=20,
                 follow_redirects=False, transport=self.transport,
                 headers={'Authorization': f'Bearer {self.token}'},
             ) as client:
                 response = await client.request(method, path,
                     **({'params': values} if method == 'GET' else {'data': values}))
-                if response.status_code >= 300:
-                    # Never propagate Meta's body, request URL, or raw exception.
-                    raise ThreadsError(f'Threads API: HTTP {response.status_code}; проверьте доступ и разрешения.')
-                result = response.json()
-                if not isinstance(result, dict) or 'error' in result:
-                    raise ThreadsError('Threads API вернул ошибку.')
+                try:
+                    result = response.json()
+                except ValueError:
+                    result = None
+                if response.status_code >= 300 or (isinstance(result, dict) and 'error' in result):
+                    error = result.get('error', {}) if isinstance(result, dict) else {}
+                    error = error if isinstance(error, dict) else {}
+                    raise ThreadsError('Threads API отклонил запрос.',
+                        http_status=response.status_code, code=error.get('code'),
+                        subcode=error.get('error_subcode')) from None
+                if not isinstance(result, dict):
+                    raise ThreadsError('Threads API вернул неверный формат.')
                 return result
         except (httpx.HTTPError, ValueError):
             raise ThreadsError('Ответ Threads API не получен или имеет неверный формат.') from None
@@ -141,3 +160,4 @@ class ThreadsAPI:
         if not isinstance(expires, int) or isinstance(expires, bool) or expires <= 0:
             raise ThreadsError('Не удалось проверить срок доступа Threads.')
         return {'access_token': result['access_token'], 'expires_in': expires}
+

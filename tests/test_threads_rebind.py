@@ -38,6 +38,9 @@ class API:
         self.state['sends'].append(('publish', user_id))
         return '789'
 
+    async def container_status(self, container_id):
+        return 'FINISHED'
+
 
 @pytest_asyncio.fixture
 async def setup():
@@ -193,3 +196,4 @@ async def test_pending_post_sends_once_with_new_binding_and_no_ambiguous_retry(s
     assert state['sends'] == [('create', '222'), ('publish', '222')]
     assert (await module.store.get(records[2]['id']))['status'] == 'published'
     assert await module.store.get(records[3]['id']) == records[3]
+
